@@ -10,13 +10,11 @@ import { shimTag } from './shim.js';
 const ROBOTS = 'X-Robots-Tag';
 const ROBOTS_VALUE = 'noindex, nofollow';
 const GALAXY_CSP = `frame-ancestors 'self' https://${ENTRY}.${BASE}`;
-const CSS_LIMIT = 2 * 1024 * 1024;
-const JS_LIMIT = 5 * 1024 * 1024;
+const LIMITS = { css: 2 * 1024 * 1024, js: 5 * 1024 * 1024 };
 const STATIC_DEST = new Set(['script', 'style', 'image', 'font', 'audio', 'video']);
 const STATIC_EXT = /\.(js|css|png|jpe?g|gif|webp|svg|woff2?|ttf|mp3|ogg|wav|wasm)$/;
 const NULL_BODY = new Set([101, 204, 205, 304]);
 const CACHE_STATIC = { cacheEverything: true, cacheTtl: 86400 };
-const CACHE_NONE = { cacheTtl: 0 };
 
 function page(status, title) {
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8">`
@@ -48,12 +46,49 @@ function isStatic(request, url, upstreamHost, cookie) {
   return upstreamHost !== GALAXY_HOST && path.endsWith('.json');
 }
 
-// Body is decoded as UTF-8, so leave other charsets and oversized bodies alone.
-function canRewriteText(headers, contentType, limit) {
-  const len = Number(headers.get('content-length'));
-  if (len > limit) return false;
+// Body is decoded as UTF-8, so leave other charsets alone.
+function isUtf8(contentType) {
   const cs = /charset\s*=\s*"?([^";\s]+)/i.exec(contentType);
   return !cs || /^utf-?8$/i.test(cs[1]);
+}
+
+// Reads at most `limit` bytes. Returns the text when the whole body fits,
+// otherwise a stream that replays what was read and then the untouched rest.
+async function readBounded(body, limit) {
+  const reader = body.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.byteLength;
+    if (total > limit) {
+      return {
+        stream: new ReadableStream({
+          start(c) { for (const ch of chunks) c.enqueue(ch); },
+          async pull(c) {
+            const r = await reader.read();
+            if (r.done) c.close();
+            else c.enqueue(r.value);
+          },
+          cancel(reason) { return reader.cancel(reason); },
+        }),
+      };
+    }
+  }
+  const all = new Uint8Array(total);
+  let off = 0;
+  for (const ch of chunks) { all.set(ch, off); off += ch.byteLength; }
+  return { text: new TextDecoder().decode(all) };
+}
+
+async function rewriteBounded(upstream, respInit, limit, fn, changed) {
+  if (Number(upstream.headers.get('content-length')) > limit) return new Response(upstream.body, respInit);
+  const r = await readBounded(upstream.body, limit);
+  if (r.stream) return new Response(r.stream, respInit);
+  changed();
+  return new Response(fn(r.text, BASE), respInit);
 }
 
 async function proxy(request, env, deps, url, upstreamHost) {
@@ -68,16 +103,21 @@ async function proxy(request, env, deps, url, upstreamHost) {
   }
 
   const method = request.method.toUpperCase();
-  const init = {
-    method,
-    headers,
-    redirect: 'manual',
-    cf: isStatic(request, url, upstreamHost, cookie) ? CACHE_STATIC : CACHE_NONE,
-  };
+  const cacheable = isStatic(request, url, upstreamHost, cookie);
+  const init = { method, headers, redirect: 'manual' };
+  if (cacheable) init.cf = CACHE_STATIC;
+  else init.cache = 'no-store';
   if (method !== 'GET' && method !== 'HEAD') init.body = request.body;
 
   const upstream = await deps.fetch(upstreamUrl, init);
-  const out = clientHeaders(upstream, BASE);
+  // Cached assets are shared, so they must never carry per-user cookies.
+  let source = upstream;
+  if (cacheable) {
+    const h = new Headers(upstream.headers);
+    h.delete('set-cookie');
+    source = { headers: h };
+  }
+  const out = clientHeaders(source, BASE);
   if (upstreamHost === GALAXY_HOST) out.set('content-security-policy', GALAXY_CSP);
 
   const status = upstream.status;
@@ -97,16 +137,11 @@ async function proxy(request, env, deps, url, upstreamHost) {
     const rw = htmlRewriter(BASE, shimTag(BASE), deps.HTMLRewriter);
     return rw.transform(new Response(upstream.body, respInit));
   }
-  if (type.includes('text/css') && canRewriteText(upstream.headers, type, CSS_LIMIT)) {
-    const text = await upstream.text();
-    changed();
-    return new Response(text.length > CSS_LIMIT ? text : rewriteCss(text, BASE), respInit);
+  if (type.includes('text/css') && isUtf8(type)) {
+    return rewriteBounded(upstream, respInit, deps.limits.css, rewriteCss, changed);
   }
-  if (/javascript|ecmascript/.test(type) && upstreamHost !== GALAXY_HOST
-    && canRewriteText(upstream.headers, type, JS_LIMIT)) {
-    const text = await upstream.text();
-    changed();
-    return new Response(text.length > JS_LIMIT ? text : rewriteJsOrigin(text, BASE), respInit);
+  if (/javascript|ecmascript/.test(type) && upstreamHost !== GALAXY_HOST && isUtf8(type)) {
+    return rewriteBounded(upstream, respInit, deps.limits.js, rewriteJsOrigin, changed);
   }
   return new Response(upstream.body, respInit);
 }
@@ -116,6 +151,7 @@ export async function handle(request, env, deps = {}) {
     fetch: deps.fetch || ((...a) => globalThis.fetch(...a)),
     HTMLRewriter: deps.HTMLRewriter || globalThis.HTMLRewriter,
     now: deps.now || Date.now,
+    limits: deps.limits || LIMITS,
   };
   try {
     const url = new URL(request.url);
@@ -135,6 +171,7 @@ export async function handle(request, env, deps = {}) {
     const verdict = await decide(request, upstreamHost, env);
     if (verdict === 'deny') return page(403, 'Not available');
     if (verdict === 'direct') {
+      if (request.method !== 'GET' && request.method !== 'HEAD') return page(403, 'Not available');
       const target = fromProxyUrl('https://' + host + url.pathname + url.search, BASE);
       return new Response(null, {
         status: 307,

@@ -205,7 +205,10 @@ test('non-static, cookie-carrying and galaxy json requests are not cached', asyn
     headers: { Cookie: ck, Authorization: 'Bearer x' },
   }), env, deps(f));
   assert.equal(f.calls.length, 5);
-  for (const c of f.calls) assert.deepEqual(c.init.cf, { cacheTtl: 0 });
+  for (const c of f.calls) {
+    assert.equal(c.init.cache, 'no-store');
+    assert.equal('cf' in c.init, false);
+  }
 });
 
 test('css is rewritten and content-length dropped', async () => {
@@ -275,4 +278,91 @@ test('default export delegates to handle', async () => {
   const env = await makeEnv();
   const res = await worker.fetch(new Request('https://notes.1brink.me/robots.txt'), env, {});
   assert.equal(await res.text(), 'User-agent: *\nDisallow: /');
+});
+
+test('static fetches use the edge cache and no fetch cache mode', async () => {
+  const env = await makeEnv();
+  const f = fakeFetch(new Response('x', { headers: { 'Content-Type': 'image/png' } }));
+  await handle(new Request('https://h-a-1github-1io.1brink.me/a.png', { headers: { Cookie: await authCookie(env) } }), env, deps(f));
+  assert.equal('cache' in f.calls[0].init, false);
+});
+
+test('static responses never pass upstream cookies on', async () => {
+  const env = await makeEnv();
+  const up = new Response('x', { headers: { 'Content-Type': 'image/png' } });
+  up.headers.append('Set-Cookie', 'track=1; Path=/');
+  const f = fakeFetch(up);
+  const res = await handle(new Request('https://h-a-1github-1io.1brink.me/a.png', {
+    headers: { Cookie: await authCookie(env) },
+  }), env, deps(f));
+  assert.equal(res.headers.get('set-cookie'), null);
+});
+
+test('non-static responses still pass renamed upstream cookies', async () => {
+  const env = await makeEnv();
+  const up = new Response('x', { headers: { 'Content-Type': 'text/plain' } });
+  up.headers.append('Set-Cookie', 'sid=1; Path=/');
+  const f = fakeFetch(up);
+  const res = await handle(new Request('https://gx.1brink.me/api', { headers: { Cookie: await authCookie(env) } }), env, deps(f));
+  assert.match(res.headers.get('set-cookie'), /^__Host-g_sid=1/);
+});
+
+test('direct verdict only redirects GET and HEAD', async () => {
+  const env = await makeEnv();
+  const f = fakeFetch();
+  const ck = await authCookie(env);
+  const head = await handle(new Request('https://h-evil-1com.1brink.me/a.png', {
+    method: 'HEAD', headers: { Cookie: ck, 'Sec-Fetch-Dest': 'empty' },
+  }), env, deps(f));
+  assert.equal(head.status, 307);
+  const post = await handle(new Request('https://h-evil-1com.1brink.me/api', {
+    method: 'POST', body: 'a=1', headers: { Cookie: ck, 'Sec-Fetch-Dest': 'empty' },
+  }), env, deps(f));
+  assert.equal(post.status, 403);
+  assert.equal(post.headers.get('location'), null);
+  assert.equal(f.calls.length, 0);
+});
+
+function chunkedBody(text, size) {
+  const bytes = new TextEncoder().encode(text);
+  let i = 0;
+  return new ReadableStream({
+    pull(c) {
+      if (i >= bytes.length) { c.close(); return; }
+      c.enqueue(bytes.slice(i, i + size));
+      i += size;
+    },
+  });
+}
+
+test('css over the byte limit streams through unchanged', async () => {
+  const env = await makeEnv();
+  // 20 chars of two-byte text: 40 bytes, over a 30 byte cap but only 20 UTF-16 units
+  const css = "a{b:url('https://galaxy.click/x')}" + 'é'.repeat(20);
+  const f = fakeFetch(new Response(chunkedBody(css, 7), { headers: { 'Content-Type': 'text/css' } }));
+  const req = new Request('https://gx.1brink.me/s.css', { headers: { Cookie: await authCookie(env) } });
+  const res = await handle(req, env, { ...deps(f), limits: { css: 30, js: 30 } });
+  const got = new Uint8Array(await res.arrayBuffer());
+  assert.deepEqual(got, new TextEncoder().encode(css));
+});
+
+test('css under the byte limit read in chunks is rewritten', async () => {
+  const env = await makeEnv();
+  const css = "a{b:url('https://galaxy.click/x')}";
+  const f = fakeFetch(new Response(chunkedBody(css, 5), { headers: { 'Content-Type': 'text/css' } }));
+  const req = new Request('https://gx.1brink.me/s.css', { headers: { Cookie: await authCookie(env) } });
+  const res = await handle(req, env, { ...deps(f), limits: { css: 1000, js: 1000 } });
+  assert.equal(await res.text(), "a{b:url('https://gx.1brink.me/x')}");
+});
+
+test('js over the byte limit keeps its content-length and body', async () => {
+  const env = await makeEnv();
+  const js = 'fetch("https://galaxy.click/api");'.repeat(4);
+  const f = fakeFetch(new Response(chunkedBody(js, 9), {
+    headers: { 'Content-Type': 'text/javascript', 'Content-Length': String(js.length) },
+  }));
+  const req = new Request('https://h-a-1github-1io.1brink.me/m.js', { headers: { Cookie: await authCookie(env) } });
+  const res = await handle(req, env, { ...deps(f), limits: { css: 50, js: 50 } });
+  assert.equal(res.headers.get('content-length'), String(js.length));
+  assert.equal(await res.text(), js);
 });
