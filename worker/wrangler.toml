@@ -7,4 +7,4 @@ routes = [{ pattern = "*.1brink.me/*", zone_name = "1brink.me" }]
 
 [[kv_namespaces]]
 binding = "KV"
-id = "REPLACE_WITH_KV_ID"
+id = "7556fc3c1d984c6b979ccad087160a0b"
