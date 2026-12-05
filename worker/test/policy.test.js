@@ -85,3 +85,43 @@ test('KV get failure is treated as not learned', async () => {
   const env = { KV: makeKV({}, { failGet: true }) };
   assert.equal(await decide(req({ 'Sec-Fetch-Dest': 'image' }), 'y.example.org', env), 'direct');
 });
+
+test('unknown hosts are remembered as not learned for 60 s', async () => {
+  const kv = makeKV();
+  let gets = 0;
+  const get = kv.get.bind(kv);
+  kv.get = async (k) => { gets++; return get(k); };
+  const env = { KV: kv };
+  const r = req({ 'Sec-Fetch-Dest': 'image' });
+  const T = 1_000_000;
+  assert.equal(await decide(r, 'n.example.org', env, T), 'direct');
+  assert.equal(await decide(r, 'n.example.org', env, T + 59_000), 'direct');
+  assert.equal(gets, 1);
+  assert.equal(await decide(r, 'n.example.org', env, T + 61_000), 'direct');
+  assert.equal(gets, 2);
+  // another isolate learned it meanwhile: seen once the entry expires
+  kv.store.set('learn:n.example.org', '1');
+  assert.equal(await decide(r, 'n.example.org', env, T + 62_000), 'direct');
+  assert.equal(await decide(r, 'n.example.org', env, T + 122_000), 'proxy');
+});
+
+test('learning a host clears its negative entry', async () => {
+  const kv = makeKV();
+  const env = { KV: kv };
+  const T = 2_000_000;
+  assert.equal(await decide(req({ 'Sec-Fetch-Dest': 'image' }), 'm.example.org', env, T), 'direct');
+  assert.equal(await decide(req({ 'Sec-Fetch-Dest': 'iframe', Referer: GX }), 'm.example.org', env, T + 1000), 'proxy');
+  assert.equal(await decide(req({ 'Sec-Fetch-Dest': 'image' }), 'm.example.org', env, T + 2000), 'proxy');
+});
+
+test('KV errors are not remembered as not learned', async () => {
+  let fail = true;
+  const kv = makeKV({ 'learn:e.example.org': '1' });
+  const get = kv.get.bind(kv);
+  kv.get = async (k) => { if (fail) throw new Error('kv down'); return get(k); };
+  const env = { KV: kv };
+  const T = 3_000_000;
+  assert.equal(await decide(req({ 'Sec-Fetch-Dest': 'image' }), 'e.example.org', env, T), 'direct');
+  fail = false;
+  assert.equal(await decide(req({ 'Sec-Fetch-Dest': 'image' }), 'e.example.org', env, T + 1000), 'proxy');
+});

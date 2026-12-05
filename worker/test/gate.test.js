@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  signToken, verifyToken, readGateCookie, checkCode, handleGate, gatePage, requireGate,
+  signToken, verifyToken, readGateCookie, readGateCookies, checkCode, handleGate, gatePage, requireGate,
 } from '../src/gate.js';
 
 async function sha256hex(s) {
@@ -13,6 +13,8 @@ function memoryKV() {
   return {
     async get(k) { return m.has(k) ? m.get(k) : null; },
     async put(k, v) { m.set(k, v); },
+    async delete(k) { m.delete(k); },
+    has(k) { return m.has(k); },
   };
 }
 async function makeEnv(extra = {}) {
@@ -227,4 +229,93 @@ test('requireGate', async () => {
   const t = await signToken('sam', NOW, env.GATE_KEY);
   const ok = await requireGate(new Request('https://gx.1brink.me/x', { headers: { cookie: `__Secure-1b=${t}` } }), env, NOW);
   assert.equal(ok, null);
+});
+
+test('readGateCookies returns every gate cookie value', () => {
+  const r = new Request('https://x.1brink.me/', { headers: { cookie: '__Secure-1b=a.1.b; x=1; __Secure-1b=c.2.d;__Secure-1b=' } });
+  assert.deepEqual(readGateCookies(r), ['a.1.b', 'c.2.d']);
+  assert.deepEqual(readGateCookies(new Request('https://x.1brink.me/')), []);
+});
+
+test('a junk gate cookie in front of the real one does not log the user out', async () => {
+  const env = await makeEnv();
+  const t = await signToken('sam', NOW, env.GATE_KEY);
+  const cookie = `__Secure-1b=sam.${NOW}.AAAA; __Secure-1b=junk; __Secure-1b=${t}`;
+  assert.equal(await requireGate(new Request('https://gx.1brink.me/x', { headers: { cookie } }), env, NOW), null);
+  const page = await handleGate(new Request('https://notes.1brink.me/', { headers: { cookie } }), env, NOW);
+  assert.match(await page.text(), /Log out/);
+  const bad = await requireGate(new Request('https://gx.1brink.me/x', { headers: { cookie: '__Secure-1b=junk; __Secure-1b=x.1.y' } }), env, NOW);
+  assert.equal(bad.status, 302);
+});
+
+test('login and logout POSTs from other sites are refused', async () => {
+  const env = await makeEnv();
+  for (const site of ['same-site', 'cross-site', 'none']) {
+    const out = await handleGate(new Request('https://notes.1brink.me/logout', {
+      method: 'POST', headers: { 'Sec-Fetch-Site': site },
+    }), env, NOW);
+    assert.equal(out.status, 403, site);
+    assert.equal(out.headers.get('set-cookie'), null);
+    assert.equal(out.headers.get('clear-site-data'), null);
+    assert.equal(out.headers.get('x-robots-tag'), 'noindex, nofollow');
+    const req = login('pear-42');
+    req.headers.set('Sec-Fetch-Site', site);
+    const inRes = await handleGate(req, env, NOW);
+    assert.equal(inRes.status, 403, site);
+    assert.equal(inRes.headers.get('set-cookie'), null);
+  }
+  const ok = await handleGate(new Request('https://notes.1brink.me/logout', {
+    method: 'POST', headers: { 'Sec-Fetch-Site': 'same-origin' },
+  }), env, NOW);
+  assert.equal(ok.status, 200);
+  const req = login('pear-42');
+  req.headers.set('Sec-Fetch-Site', 'same-origin');
+  assert.equal((await handleGate(req, env, NOW)).status, 303);
+});
+
+test('successful login resets the rate limit for that IP', async () => {
+  const env = await makeEnv();
+  for (let i = 0; i < 9; i++) await handleGate(login('bad' + i), env, NOW);
+  assert.equal((await handleGate(login('pear-42'), env, NOW)).status, 303);
+  assert.equal(env.KV.has('rl:1.2.3.4'), false);
+  await handleGate(login('bad'), env, NOW);
+  assert.equal((await handleGate(login('pear-42'), env, NOW)).status, 303);
+});
+
+test('login still works when the KV delete fails', async () => {
+  const env = await makeEnv();
+  env.KV.delete = async () => { throw new Error('kv down'); };
+  assert.equal((await handleGate(login('pear-42'), env, NOW)).status, 303);
+});
+
+test('missing or short GATE_KEY: no token is valid and login fails generically', async () => {
+  const short = 'k'.repeat(31);
+  for (const key of [undefined, '', short]) {
+    const env = await makeEnv({ GATE_KEY: key });
+    const t = await signToken('sam', NOW, short);
+    assert.equal(await verifyToken(t, env, NOW), null, String(key));
+    const res = await handleGate(login('pear-42'), env, NOW);
+    assert.equal(res.status, 500, String(key));
+    assert.equal(res.headers.get('set-cookie'), null);
+    const html = await res.text();
+    assert.doesNotMatch(html, /GATE_KEY|key|secret|Error/i);
+    assert.equal(res.headers.get('x-robots-tag'), 'noindex, nofollow');
+  }
+  const ok = await makeEnv({ GATE_KEY: 'k'.repeat(32) });
+  assert.equal((await handleGate(login('pear-42'), ok, NOW)).status, 303);
+});
+
+test('login with a large Content-Length is refused before the body is read', async () => {
+  const env = await makeEnv();
+  let read = false;
+  const fake = {
+    url: 'https://notes.1brink.me/login',
+    method: 'POST',
+    headers: new Headers({ 'Content-Length': '4097', 'CF-Connecting-IP': '1.2.3.4' }),
+    async text() { read = true; return ''; },
+  };
+  const res = await handleGate(fake, env, NOW);
+  assert.equal(res.status, 413);
+  assert.equal(read, false);
+  assert.equal(res.headers.get('x-robots-tag'), 'noindex, nofollow');
 });

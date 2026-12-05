@@ -7,6 +7,7 @@ const MAX_FUTURE_MS = 5 * 60 * 1000;
 const RL_LIMIT = 10;
 const RL_TTL = 600;
 const MAX_BODY = 4096;
+const MIN_KEY_LEN = 32;
 const enc = new TextEncoder();
 
 function b64urlEncode(bytes) {
@@ -25,6 +26,11 @@ function b64urlDecode(str) {
   } catch {
     return null;
   }
+}
+
+// A missing or short signing key makes every token invalid.
+function keyOk(env) {
+  return !!env && typeof env.GATE_KEY === 'string' && env.GATE_KEY.length >= MIN_KEY_LEN;
 }
 
 function hmacKey(key, usages) {
@@ -48,6 +54,7 @@ function parseCodes(env) {
 }
 
 export async function verifyToken(token, env, now) {
+  if (!keyOk(env)) return null;
   if (typeof token !== 'string' || token.length > 200) return null;
   const parts = token.split('.');
   if (parts.length !== 3) return null;
@@ -72,14 +79,24 @@ export async function verifyToken(token, env, now) {
 }
 
 export function readGateCookie(request) {
+  const all = readGateCookies(request);
+  return all.length ? all[0] : null;
+}
+
+// Every non-empty gate cookie value, in header order. A page on a sibling host
+// can set a same-named cookie with a longer path, which browsers send first.
+export function readGateCookies(request) {
   const header = request.headers.get('cookie');
-  if (!header) return null;
+  const out = [];
+  if (!header) return out;
   for (const part of header.split(';')) {
     const i = part.indexOf('=');
     if (i < 0) continue;
-    if (part.slice(0, i).trim() === COOKIE_NAME) return part.slice(i + 1).trim();
+    if (part.slice(0, i).trim() !== COOKIE_NAME) continue;
+    const v = part.slice(i + 1).trim();
+    if (v && !out.includes(v)) out.push(v);
   }
-  return null;
+  return out;
 }
 
 function hexToBytes(hex) {
@@ -206,10 +223,25 @@ async function readForm(request) {
 }
 
 async function authedName(request, env, now) {
-  return verifyToken(readGateCookie(request), env, now);
+  for (const token of readGateCookies(request)) {
+    const name = await verifyToken(token, env, now);
+    if (name) return name;
+  }
+  return null;
+}
+
+// Gate forms are only ever posted from the entry page itself.
+function fromOwnPage(request) {
+  const site = request.headers.get('sec-fetch-site');
+  return !site || site === 'same-origin';
 }
 
 async function handleLogin(request, env, now) {
+  const len = request.headers.get('content-length');
+  if (len !== null && !(Number(len) <= MAX_BODY)) return plain(413, 'Too large');
+  if (!keyOk(env)) {
+    return gatePage({ authed: false, error: 'Something went wrong. Try again later.', status: 500 });
+  }
   const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
   const key = `rl:${ip}`;
   const count = parseInt((await env.KV.get(key)) || '0', 10) || 0;
@@ -222,6 +254,11 @@ async function handleLogin(request, env, now) {
   if (!name) {
     await env.KV.put(key, String(count + 1), { expirationTtl: RL_TTL });
     return gatePage({ authed: false, error: 'Wrong code', next });
+  }
+  try {
+    await env.KV.delete(key);
+  } catch {
+    // the counter expires on its own
   }
   const token = await signToken(name, now, env.GATE_KEY);
   return new Response(null, {
@@ -240,6 +277,9 @@ export async function handleGate(request, env, now) {
   if (method === 'GET' && pathname === '/') {
     const name = await authedName(request, env, now);
     return gatePage({ authed: !!name, next: url.searchParams.get('next') || '' });
+  }
+  if (method === 'POST' && (pathname === '/login' || pathname === '/logout') && !fromOwnPage(request)) {
+    return plain(403, 'Forbidden');
   }
   if (method === 'POST' && pathname === '/login') return handleLogin(request, env, now);
   if (method === 'POST' && pathname === '/logout') {

@@ -5,6 +5,7 @@ import { signToken } from '../src/gate.js';
 import { _resetLearnedCache } from '../src/policy.js';
 
 const NOW = 1_800_000_000_000;
+const CACHE_STATIC = { cacheEverything: true, cacheTtlByStatus: { '200-299': 86400, '404': 60, '500-599': 0 } };
 
 function memoryKV() {
   const m = new Map();
@@ -184,13 +185,13 @@ test('static requests without cookies are cached at the edge', async () => {
   const f = fakeFetch(new Response('x', { headers: { 'Content-Type': 'image/png' } }));
   const ck = await authCookie(env);
   await handle(new Request('https://h-a-1github-1io.1brink.me/img/a.png', { headers: { Cookie: ck } }), env, deps(f));
-  assert.deepEqual(f.calls[0].init.cf, { cacheEverything: true, cacheTtl: 86400 });
+  assert.deepEqual(f.calls[0].init.cf, CACHE_STATIC);
   await handle(new Request('https://h-a-1github-1io.1brink.me/x', {
     headers: { Cookie: ck, 'Sec-Fetch-Dest': 'script' },
   }), env, deps(f));
-  assert.deepEqual(f.calls[1].init.cf, { cacheEverything: true, cacheTtl: 86400 });
+  assert.deepEqual(f.calls[1].init.cf, CACHE_STATIC);
   await handle(new Request('https://h-a-1github-1io.1brink.me/data.json', { headers: { Cookie: ck } }), env, deps(f));
-  assert.deepEqual(f.calls[2].init.cf, { cacheEverything: true, cacheTtl: 86400 });
+  assert.deepEqual(f.calls[2].init.cf, CACHE_STATIC);
 });
 
 test('non-static, cookie-carrying and galaxy json requests are not cached', async () => {
@@ -490,4 +491,17 @@ test('public CDN navigations, other methods and other hosts still need the gate'
     assert.equal(res.status, 302, `${method} ${u} ${JSON.stringify(h)}`);
   }
   assert.equal(f.calls.length, 0);
+});
+
+test('js larger than 1 MB is not rewritten by default', async () => {
+  const env = await makeEnv();
+  const js = 'x("https://galaxy.click");' + ' '.repeat(1024 * 1024);
+  const f = fakeFetch(new Response(js, {
+    headers: { 'Content-Type': 'text/javascript', 'Content-Length': String(js.length) },
+  }));
+  const res = await handle(new Request('https://h-a-1github-1io.1brink.me/m.js', {
+    headers: { Cookie: await authCookie(env) },
+  }), env, { fetch: f, HTMLRewriter: FakeRewriter, now: () => NOW });
+  assert.equal(await res.text(), js);
+  assert.equal(res.headers.get('content-length'), String(js.length));
 });

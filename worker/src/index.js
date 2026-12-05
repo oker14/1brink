@@ -10,11 +10,14 @@ import { shimTag } from './shim.js';
 const ROBOTS = 'X-Robots-Tag';
 const ROBOTS_VALUE = 'noindex, nofollow';
 const GALAXY_CSP = `frame-ancestors 'self' https://${ENTRY}.${BASE}`;
-const LIMITS = { css: 2 * 1024 * 1024, js: 5 * 1024 * 1024 };
+const LIMITS = { css: 2 * 1024 * 1024, js: 1024 * 1024 };
 const STATIC_DEST = new Set(['script', 'style', 'image', 'font', 'audio', 'video']);
 const STATIC_EXT = /\.(js|css|png|jpe?g|gif|webp|svg|woff2?|ttf|mp3|ogg|wav|wasm)$/;
 const NULL_BODY = new Set([101, 204, 205, 304]);
-const CACHE_STATIC = { cacheEverything: true, cacheTtl: 86400 };
+const CACHE_STATIC = {
+  cacheEverything: true,
+  cacheTtlByStatus: { '200-299': 86400, '404': 60, '500-599': 0 },
+};
 const NAV_DEST = new Set(['document', 'iframe', 'frame', 'embed', 'object']);
 
 function page(status, title) {
@@ -210,7 +213,7 @@ export async function handle(request, env, deps = {}) {
       if (blocked) return blocked;
     }
 
-    const verdict = await decide(request, upstreamHost, env);
+    const verdict = await decide(request, upstreamHost, env, d.now());
     if (verdict === 'deny') return page(403, 'Not available');
     if (verdict === 'direct') {
       if (request.method !== 'GET' && request.method !== 'HEAD') return page(403, 'Not available');
