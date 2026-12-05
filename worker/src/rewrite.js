@@ -56,8 +56,8 @@ export function rewriteJsOrigin(text, base) {
   return text.replaceAll('https://galaxy.click', 'https://gx.' + base);
 }
 
-export function htmlRewriter(base, headHtml) {
-  const rw = new HTMLRewriter();
+export function htmlRewriter(base, headHtml, RewriterClass = globalThis.HTMLRewriter) {
+  const rw = new RewriterClass();
   let injected = false;
   let sawHead = false;
   const inject = (el) => {

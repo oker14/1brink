@@ -1,0 +1,278 @@
+import { test, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import worker, { handle } from '../src/index.js';
+import { signToken } from '../src/gate.js';
+import { _resetLearnedCache } from '../src/policy.js';
+
+const NOW = 1_800_000_000_000;
+
+function memoryKV() {
+  const m = new Map();
+  return {
+    async get(k) { return m.has(k) ? m.get(k) : null; },
+    async put(k, v) { m.set(k, v); },
+  };
+}
+
+async function makeEnv() {
+  return { GATE_KEY: 'k'.repeat(44), CODES: JSON.stringify({ sam: '0'.repeat(64) }), KV: memoryKV() };
+}
+
+class FakeRewriter {
+  on() { return this; }
+  transform(resp) { return resp; }
+}
+
+function fakeFetch(respond) {
+  const calls = [];
+  const fn = async (url, init) => {
+    calls.push({ url: String(url), init });
+    if (typeof respond === 'function') return respond(url, init);
+    return respond || new Response('ok', { headers: { 'Content-Type': 'text/plain' } });
+  };
+  fn.calls = calls;
+  return fn;
+}
+
+function deps(fetch) {
+  return { fetch, HTMLRewriter: FakeRewriter, now: () => NOW };
+}
+
+async function authCookie(env) {
+  return '__Secure-1b=' + (await signToken('sam', NOW, env.GATE_KEY));
+}
+
+beforeEach(() => _resetLearnedCache());
+
+test('unauthed galaxy request redirects to notes without fetching', async () => {
+  const env = await makeEnv();
+  const f = fakeFetch();
+  const res = await handle(new Request('https://gx.1brink.me/'), env, deps(f));
+  assert.equal(res.status, 302);
+  assert.ok(res.headers.get('location').startsWith('https://notes.1brink.me/?next='));
+  assert.equal(f.calls.length, 0);
+});
+
+test('authed galaxy request goes to galaxy.click with only renamed cookies', async () => {
+  const env = await makeEnv();
+  const f = fakeFetch();
+  const req = new Request('https://gx.1brink.me/play/1', {
+    headers: { Cookie: (await authCookie(env)) + '; __Host-g_sid=abc; other=1', 'Sec-Fetch-Dest': 'document' },
+  });
+  const res = await handle(req, env, deps(f));
+  assert.equal(res.status, 200);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0].url, 'https://galaxy.click/play/1');
+  assert.equal(f.calls[0].init.headers.get('cookie'), 'sid=abc');
+  assert.equal(f.calls[0].init.redirect, 'manual');
+  assert.equal(f.calls[0].init.body, undefined);
+  assert.equal(res.headers.get('x-robots-tag'), 'noindex, nofollow');
+});
+
+test('galaxy responses may only be framed by notes', async () => {
+  const env = await makeEnv();
+  const f = fakeFetch(new Response('<p>x</p>', {
+    headers: { 'Content-Type': 'text/html', 'Content-Security-Policy': "frame-ancestors 'none'" },
+  }));
+  const req = new Request('https://gx.1brink.me/', { headers: { Cookie: await authCookie(env) } });
+  const res = await handle(req, env, deps(f));
+  assert.equal(res.headers.get('content-security-policy'), "frame-ancestors 'self' https://notes.1brink.me");
+});
+
+test('cross-site requests to galaxy carry no galaxy cookies', async () => {
+  const env = await makeEnv();
+  const f = fakeFetch();
+  const req = new Request('https://gx.1brink.me/api/save', {
+    method: 'POST',
+    body: 'a=1',
+    headers: {
+      Cookie: (await authCookie(env)) + '; __Host-g_sid=abc',
+      'Sec-Fetch-Site': 'same-site', 'Sec-Fetch-Dest': 'empty',
+    },
+  });
+  await handle(req, env, deps(f));
+  assert.equal(f.calls[0].init.headers.get('cookie'), null);
+  assert.equal(f.calls[0].init.method, 'POST');
+  assert.notEqual(f.calls[0].init.body, undefined);
+});
+
+test('unknown game host as a document is denied without fetching', async () => {
+  const env = await makeEnv();
+  const f = fakeFetch();
+  const req = new Request('https://h-evil-1com.1brink.me/', {
+    headers: { Cookie: await authCookie(env), 'Sec-Fetch-Dest': 'document' },
+  });
+  const res = await handle(req, env, deps(f));
+  assert.equal(res.status, 403);
+  assert.equal(res.headers.get('x-robots-tag'), 'noindex, nofollow');
+  assert.equal(f.calls.length, 0);
+});
+
+test('unknown game host for a subresource redirects to the real url', async () => {
+  const env = await makeEnv();
+  const f = fakeFetch();
+  const req = new Request('https://h-evil-1com.1brink.me/a.png?x=1', {
+    headers: { Cookie: await authCookie(env), 'Sec-Fetch-Dest': 'image' },
+  });
+  const res = await handle(req, env, deps(f));
+  assert.equal(res.status, 307);
+  assert.equal(res.headers.get('location'), 'https://evil.com/a.png?x=1');
+  assert.equal(f.calls.length, 0);
+});
+
+test('undecodable host under the base is a 404', async () => {
+  const env = await makeEnv();
+  const f = fakeFetch();
+  const req = new Request('https://zz.1brink.me/', { headers: { Cookie: await authCookie(env) } });
+  const res = await handle(req, env, deps(f));
+  assert.equal(res.status, 404);
+  assert.equal(f.calls.length, 0);
+});
+
+test('upstream redirect location is mapped to the proxy host', async () => {
+  const env = await makeEnv();
+  const f = fakeFetch(new Response(null, { status: 302, headers: { Location: 'https://galaxy.click/login' } }));
+  const req = new Request('https://gx.1brink.me/x', { headers: { Cookie: await authCookie(env) } });
+  const res = await handle(req, env, deps(f));
+  assert.equal(res.status, 302);
+  assert.equal(res.headers.get('location'), 'https://gx.1brink.me/login');
+});
+
+test('robots.txt disallows everything on any host', async () => {
+  const env = await makeEnv();
+  const f = fakeFetch();
+  for (const host of ['notes.1brink.me', 'gx.1brink.me']) {
+    const res = await handle(new Request(`https://${host}/robots.txt`), env, deps(f));
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), 'User-agent: *\nDisallow: /');
+    assert.equal(res.headers.get('x-robots-tag'), 'noindex, nofollow');
+  }
+  assert.equal(f.calls.length, 0);
+});
+
+test('notes host serves the gate page', async () => {
+  const env = await makeEnv();
+  const res = await handle(new Request('https://notes.1brink.me/'), env, deps(fakeFetch()));
+  assert.equal(res.status, 200);
+  assert.match(await res.text(), /<form method="post" action="\/login">/);
+});
+
+test('upstream failure gives a plain 502 without error text', async () => {
+  const env = await makeEnv();
+  const f = fakeFetch(() => { throw new Error('boom at fetch (index.js:1:1)'); });
+  const req = new Request('https://gx.1brink.me/', { headers: { Cookie: await authCookie(env) } });
+  const res = await handle(req, env, deps(f));
+  assert.equal(res.status, 502);
+  const body = await res.text();
+  assert.doesNotMatch(body, /Error|boom|index\.js|at /);
+  assert.equal(res.headers.get('x-robots-tag'), 'noindex, nofollow');
+});
+
+test('hosts outside the base domain are a 404', async () => {
+  const env = await makeEnv();
+  const f = fakeFetch();
+  for (const u of ['https://notes.1brink.me.evil.com/', 'https://1brink.me/', 'https://www.1brink.me/']) {
+    const res = await handle(new Request(u), env, deps(f));
+    assert.equal(res.status, 404, u);
+    assert.equal(res.headers.get('x-robots-tag'), 'noindex, nofollow');
+  }
+  assert.equal(f.calls.length, 0);
+});
+
+test('static requests without cookies are cached at the edge', async () => {
+  const env = await makeEnv();
+  const f = fakeFetch(new Response('x', { headers: { 'Content-Type': 'image/png' } }));
+  const ck = await authCookie(env);
+  await handle(new Request('https://h-a-1github-1io.1brink.me/img/a.png', { headers: { Cookie: ck } }), env, deps(f));
+  assert.deepEqual(f.calls[0].init.cf, { cacheEverything: true, cacheTtl: 86400 });
+  await handle(new Request('https://h-a-1github-1io.1brink.me/x', {
+    headers: { Cookie: ck, 'Sec-Fetch-Dest': 'script' },
+  }), env, deps(f));
+  assert.deepEqual(f.calls[1].init.cf, { cacheEverything: true, cacheTtl: 86400 });
+  await handle(new Request('https://h-a-1github-1io.1brink.me/data.json', { headers: { Cookie: ck } }), env, deps(f));
+  assert.deepEqual(f.calls[2].init.cf, { cacheEverything: true, cacheTtl: 86400 });
+});
+
+test('non-static, cookie-carrying and galaxy json requests are not cached', async () => {
+  const env = await makeEnv();
+  const f = fakeFetch(new Response('x', { headers: { 'Content-Type': 'text/plain' } }));
+  const ck = await authCookie(env);
+  await handle(new Request('https://gx.1brink.me/play/1', { headers: { Cookie: ck } }), env, deps(f));
+  await handle(new Request('https://gx.1brink.me/a.png', { headers: { Cookie: ck + '; __Host-g_sid=1' } }), env, deps(f));
+  await handle(new Request('https://gx.1brink.me/api/list.json', { headers: { Cookie: ck } }), env, deps(f));
+  await handle(new Request('https://h-a-1github-1io.1brink.me/a.png', { method: 'POST', body: 'x', headers: { Cookie: ck } }), env, deps(f));
+  await handle(new Request('https://h-a-1github-1io.1brink.me/me.json', {
+    headers: { Cookie: ck, Authorization: 'Bearer x' },
+  }), env, deps(f));
+  assert.equal(f.calls.length, 5);
+  for (const c of f.calls) assert.deepEqual(c.init.cf, { cacheTtl: 0 });
+});
+
+test('css is rewritten and content-length dropped', async () => {
+  const env = await makeEnv();
+  const css = "a{background:url('https://galaxy.click/b.png')}";
+  const f = fakeFetch(new Response(css, {
+    headers: { 'Content-Type': 'text/css; charset=utf-8', 'Content-Length': String(css.length) },
+  }));
+  const req = new Request('https://gx.1brink.me/s.css', { headers: { Cookie: await authCookie(env) } });
+  const res = await handle(req, env, deps(f));
+  assert.equal(await res.text(), "a{background:url('https://gx.1brink.me/b.png')}");
+  assert.equal(res.headers.get('content-length'), null);
+  assert.equal(res.headers.get('content-type'), 'text/css; charset=utf-8');
+});
+
+test('js from game hosts gets the galaxy origin mapped, js from galaxy does not', async () => {
+  const env = await makeEnv();
+  const js = 'fetch("https://galaxy.click/api")';
+  const ck = await authCookie(env);
+  const mk = () => fakeFetch(new Response(js, {
+    headers: { 'Content-Type': 'application/javascript', 'Content-Length': String(js.length) },
+  }));
+  let res = await handle(new Request('https://h-a-1github-1io.1brink.me/m.js', { headers: { Cookie: ck } }), env, deps(mk()));
+  assert.equal(await res.text(), 'fetch("https://gx.1brink.me/api")');
+  assert.equal(res.headers.get('content-length'), null);
+  res = await handle(new Request('https://gx.1brink.me/m.js', { headers: { Cookie: ck } }), env, deps(mk()));
+  assert.equal(await res.text(), js);
+  assert.equal(res.headers.get('content-length'), String(js.length));
+});
+
+test('html goes through the rewriter with the shim tag', async () => {
+  const env = await makeEnv();
+  const seen = [];
+  class SpyRewriter {
+    constructor() { seen.push(this); this.handlers = []; }
+    on(sel, h) { this.handlers.push([sel, h]); return this; }
+    transform(resp) { this.transformed = true; return new Response('rewritten', resp); }
+  }
+  const f = fakeFetch(new Response('<html><head></head></html>', {
+    headers: { 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': '26' },
+  }));
+  const req = new Request('https://gx.1brink.me/', { headers: { Cookie: await authCookie(env) } });
+  const res = await handle(req, env, { ...deps(f), HTMLRewriter: SpyRewriter });
+  assert.equal(seen.length, 1);
+  assert.ok(seen[0].transformed);
+  assert.ok(seen[0].handlers.some(([sel]) => sel === 'head'));
+  assert.equal(await res.text(), 'rewritten');
+  assert.equal(res.headers.get('content-length'), null);
+  assert.equal(res.headers.get('content-type'), 'text/html; charset=utf-8');
+});
+
+test('websocket upgrades are passed through unchanged', async () => {
+  const env = await makeEnv();
+  const upstream = new Response('ws');
+  const f = fakeFetch(upstream);
+  const req = new Request('https://gx.1brink.me/socket', {
+    headers: { Cookie: (await authCookie(env)) + '; __Host-g_sid=abc', Upgrade: 'websocket' },
+  });
+  const res = await handle(req, env, deps(f));
+  assert.equal(res, upstream);
+  assert.equal(f.calls[0].url, 'https://galaxy.click/socket');
+  assert.equal(f.calls[0].init.headers.get('upgrade'), 'websocket');
+  assert.equal(f.calls[0].init.headers.get('cookie'), 'sid=abc');
+});
+
+test('default export delegates to handle', async () => {
+  const env = await makeEnv();
+  const res = await worker.fetch(new Request('https://notes.1brink.me/robots.txt'), env, {});
+  assert.equal(await res.text(), 'User-agent: *\nDisallow: /');
+});
