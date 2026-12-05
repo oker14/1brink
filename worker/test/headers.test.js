@@ -46,6 +46,7 @@ test('clientHeaders', () => {
   assert.deepEqual(h.getSetCookie(), [
     '__Host-g_a=1; Path=/; Secure; HttpOnly',
     '__Host-g_b=2; Path=/; Secure; SameSite=None',
+    '__Host-g_c=; Path=/; Secure',
   ]);
   assert.equal(h.get('x-robots-tag'), 'noindex, nofollow');
   assert.equal(h.get('content-type'), 'text/html');
@@ -59,4 +60,22 @@ test('clientHeaders relative location unchanged; ACAO mapping', () => {
   assert.equal(h.get('access-control-allow-credentials'), 'true');
   h = clientHeaders(new Response('', { headers: { 'access-control-allow-origin': '*' } }), BASE);
   assert.equal(h.get('access-control-allow-origin'), '*');
+});
+
+test('upstreamHeaders extra drops and own-domain origin/referer', () => {
+  const r = new Request('https://gx.1brink.me/', { headers: {
+    'true-client-ip': '1', forwarded: 'for=1', 'x-client-ip': '1', 'client-ip': '1',
+    origin: 'https://notes.1brink.me', referer: 'https://notes.1brink.me/a',
+  } });
+  const h = upstreamHeaders(r, 'https://galaxy.click/', BASE, null);
+  for (const n of ['true-client-ip', 'forwarded', 'x-client-ip', 'client-ip', 'origin', 'referer']) assert.equal(h.has(n), false, n);
+  const r2 = new Request('https://gx.1brink.me/', { headers: { origin: 'null', referer: 'https://other.example/p' } });
+  const h2 = upstreamHeaders(r2, 'https://galaxy.click/', BASE, null);
+  assert.equal(h2.has('origin'), false);
+  assert.equal(h2.get('referer'), 'https://other.example/p');
+});
+
+test('clientHeaders drops reporting headers', () => {
+  const h = clientHeaders(new Response('', { headers: { 'report-to': 'x', nel: 'x', 'reporting-endpoints': 'x' } }), BASE);
+  for (const n of ['report-to', 'nel', 'reporting-endpoints']) assert.equal(h.has(n), false, n);
 });
