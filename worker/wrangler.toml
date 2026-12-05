@@ -1,0 +1,9 @@
+name = "gate-worker"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = false
+routes = [{ pattern = "*.1brink.me/*", zone_name = "1brink.me" }]
+
+[[kv_namespaces]]
+binding = "KV"
+id = "REPLACE_WITH_KV_ID"
