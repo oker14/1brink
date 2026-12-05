@@ -1,4 +1,4 @@
-import { BASE, ENTRY, GALAXY_HOST } from './config.js';
+import { BASE, ENTRY, GALAXY_HOST, PUBLIC_CDN_HOSTS } from './config.js';
 import { decodeHost, fromProxyUrl } from './hosts.js';
 import { handleGate, requireGate } from './gate.js';
 import { decide } from './policy.js';
@@ -15,6 +15,7 @@ const STATIC_DEST = new Set(['script', 'style', 'image', 'font', 'audio', 'video
 const STATIC_EXT = /\.(js|css|png|jpe?g|gif|webp|svg|woff2?|ttf|mp3|ogg|wav|wasm)$/;
 const NULL_BODY = new Set([101, 204, 205, 304]);
 const CACHE_STATIC = { cacheEverything: true, cacheTtl: 86400 };
+const NAV_DEST = new Set(['document', 'iframe', 'frame', 'embed', 'object']);
 
 function page(status, title) {
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8">`
@@ -35,6 +36,40 @@ function robots() {
   return new Response('User-agent: *\nDisallow: /', {
     headers: { 'Content-Type': 'text/plain; charset=utf-8', [ROBOTS]: ROBOTS_VALUE },
   });
+}
+
+// CORS preflights never carry cookies, so they are answered here without the
+// gate or an upstream fetch. Only our own https hosts get an allow-origin.
+function preflight(request) {
+  const h = {
+    'Access-Control-Allow-Credentials': 'true',
+    'Access-Control-Allow-Methods': request.headers.get('access-control-request-method'),
+    'Access-Control-Max-Age': '600',
+    Vary: 'Origin',
+    'Cache-Control': 'no-store',
+    [ROBOTS]: ROBOTS_VALUE,
+  };
+  try {
+    const o = new URL(request.headers.get('origin'));
+    if (o.protocol === 'https:' && o.hostname.endsWith('.' + BASE)) {
+      h['Access-Control-Allow-Origin'] = o.origin;
+      const reqHeaders = request.headers.get('access-control-request-headers');
+      if (reqHeaders) h['Access-Control-Allow-Headers'] = reqHeaders;
+    }
+  } catch { /* no usable origin */ }
+  return new Response(null, { status: 204, headers: h });
+}
+
+// Cookie-less subresource loads from a few public CDNs (crossorigin fonts and
+// scripts) skip the gate. Navigations never do.
+function isPublicCdn(request, upstreamHost) {
+  const method = request.method.toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') return false;
+  if (!PUBLIC_CDN_HOSTS.includes(upstreamHost)) return false;
+  const dest = (request.headers.get('sec-fetch-dest') || '').toLowerCase();
+  if (NAV_DEST.has(dest)) return false;
+  if (!dest && (request.headers.get('accept') || '').toLowerCase().includes('text/html')) return false;
+  return true;
 }
 
 function isStatic(request, url, upstreamHost, cookie) {
@@ -91,10 +126,10 @@ async function rewriteBounded(upstream, respInit, limit, fn, changed) {
   return new Response(fn(r.text, BASE), respInit);
 }
 
-async function proxy(request, env, deps, url, upstreamHost) {
+async function proxy(request, env, deps, url, upstreamHost, publicCdn) {
   const upstreamUrl = fromProxyUrl('https://' + url.hostname + url.pathname + url.search, BASE);
   const cookie = upstreamCookie(request.headers.get('cookie'), {
-    stripAll: upstreamHost === GALAXY_HOST && isCrossSiteSub(request),
+    stripAll: publicCdn || (upstreamHost === GALAXY_HOST && isCrossSiteSub(request)),
   });
   const headers = upstreamHeaders(request, upstreamUrl, BASE, cookie);
 
@@ -112,7 +147,7 @@ async function proxy(request, env, deps, url, upstreamHost) {
   const upstream = await deps.fetch(upstreamUrl, init);
   // Cached assets are shared, so they must never carry per-user cookies.
   let source = upstream;
-  if (cacheable) {
+  if (cacheable || publicCdn) {
     const h = new Headers(upstream.headers);
     h.delete('set-cookie');
     source = { headers: h };
@@ -163,11 +198,17 @@ export async function handle(request, env, deps = {}) {
     }
     if (host === ENTRY + '.' + BASE) return await handleGate(request, env, d.now());
 
-    const blocked = await requireGate(request, env, d.now());
-    if (blocked) return blocked;
-
     const upstreamHost = decodeHost(host, BASE);
     if (!upstreamHost) return page(404, 'Not found');
+
+    if (request.method.toUpperCase() === 'OPTIONS' && request.headers.has('access-control-request-method')) {
+      return preflight(request);
+    }
+    const publicCdn = isPublicCdn(request, upstreamHost);
+    if (!publicCdn) {
+      const blocked = await requireGate(request, env, d.now());
+      if (blocked) return blocked;
+    }
 
     const verdict = await decide(request, upstreamHost, env);
     if (verdict === 'deny') return page(403, 'Not available');
@@ -179,7 +220,7 @@ export async function handle(request, env, deps = {}) {
         headers: { Location: target, 'Cache-Control': 'no-store', [ROBOTS]: ROBOTS_VALUE },
       });
     }
-    return await proxy(request, env, d, url, upstreamHost);
+    return await proxy(request, env, d, url, upstreamHost, publicCdn);
   } catch {
     return page(502, 'Not available right now');
   }

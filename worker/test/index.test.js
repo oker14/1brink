@@ -390,3 +390,104 @@ test('html rewriter is told whether the page is galaxy', async () => {
   assert.match(headHtml(seen[0]), /galaxyPage:true/);
   assert.match(headHtml(seen[1]), /galaxyPage:false/);
 });
+
+test('CORS preflight is answered at the edge without the gate', async () => {
+  const env = await makeEnv();
+  const f = fakeFetch();
+  const res = await handle(new Request('https://h-a-1github-1io.1brink.me/api/save', {
+    method: 'OPTIONS',
+    headers: {
+      Origin: 'https://gx.1brink.me',
+      'Access-Control-Request-Method': 'PUT',
+      'Access-Control-Request-Headers': 'content-type,x-k',
+    },
+  }), env, deps(f));
+  assert.equal(res.status, 204);
+  assert.equal(res.headers.get('access-control-allow-origin'), 'https://gx.1brink.me');
+  assert.equal(res.headers.get('access-control-allow-credentials'), 'true');
+  assert.equal(res.headers.get('access-control-allow-methods'), 'PUT');
+  assert.equal(res.headers.get('access-control-allow-headers'), 'content-type,x-k');
+  assert.equal(res.headers.get('access-control-max-age'), '600');
+  assert.equal(res.headers.get('vary'), 'Origin');
+  assert.equal(res.headers.get('x-robots-tag'), 'noindex, nofollow');
+  assert.equal(await res.text(), '');
+  assert.equal(f.calls.length, 0);
+});
+
+test('CORS preflight only allows https origins on the base domain', async () => {
+  const env = await makeEnv();
+  const f = fakeFetch();
+  const pre = (origin) => {
+    const h = { 'Access-Control-Request-Method': 'GET' };
+    if (origin) h.Origin = origin;
+    return handle(new Request('https://gx.1brink.me/api', { method: 'OPTIONS', headers: h }), env, deps(f));
+  };
+  for (const o of ['https://evil.com', 'http://gx.1brink.me', 'https://1brink.me.evil.com', 'null', 'junk', null]) {
+    const res = await pre(o);
+    assert.equal(res.status, 204, String(o));
+    assert.equal(res.headers.get('access-control-allow-origin'), null, String(o));
+    assert.equal(res.headers.get('access-control-allow-headers'), null);
+  }
+  assert.equal(f.calls.length, 0);
+});
+
+test('OPTIONS without a preflight header still needs the gate; undecodable hosts are 404', async () => {
+  const env = await makeEnv();
+  const f = fakeFetch();
+  const plainOptions = await handle(new Request('https://gx.1brink.me/api', { method: 'OPTIONS' }), env, deps(f));
+  assert.equal(plainOptions.status, 302);
+  const bad = await handle(new Request('https://zz.1brink.me/api', {
+    method: 'OPTIONS', headers: { Origin: 'https://gx.1brink.me', 'Access-Control-Request-Method': 'GET' },
+  }), env, deps(f));
+  assert.equal(bad.status, 404);
+  assert.equal(f.calls.length, 0);
+});
+
+test('public CDN subresources load without the gate and without cookies', async () => {
+  const env = await makeEnv();
+  const cases = [
+    ['https://h-fonts-1gstatic-1com.1brink.me/s/a.woff2', 'https://fonts.gstatic.com/s/a.woff2', { 'Sec-Fetch-Dest': 'font' }],
+    ['https://h-fonts-1googleapis-1com.1brink.me/css2?family=A', 'https://fonts.googleapis.com/css2?family=A', { 'Sec-Fetch-Dest': 'style' }],
+    ['https://h-cdn-1jsdelivr-1net.1brink.me/npm/x.js', 'https://cdn.jsdelivr.net/npm/x.js', { 'Sec-Fetch-Dest': 'script' }],
+    ['https://h-unpkg-1com.1brink.me/x@1/x.js', 'https://unpkg.com/x@1/x.js', { 'Sec-Fetch-Dest': 'empty' }],
+    ['https://h-cdnjs-1cloudflare-1com.1brink.me/a.js', 'https://cdnjs.cloudflare.com/a.js', { Accept: '*/*' }],
+  ];
+  for (const [u, real, h] of cases) {
+    const f = fakeFetch(new Response('x', { headers: { 'Content-Type': 'text/plain' } }));
+    const res = await handle(new Request(u, { headers: { ...h, Cookie: '__Host-g_sid=1' } }), env, deps(f));
+    assert.equal(res.status, 200, u);
+    assert.equal(f.calls.length, 1, u);
+    assert.equal(f.calls[0].url, real);
+    assert.equal(f.calls[0].init.headers.get('cookie'), null, u);
+  }
+  // also when logged in, nothing is forwarded and no cookies come back
+  const up = new Response('x', { headers: { 'Content-Type': 'text/plain' } });
+  up.headers.append('Set-Cookie', 'track=1');
+  const f = fakeFetch(up);
+  const res = await handle(new Request('https://h-unpkg-1com.1brink.me/x.js', {
+    headers: { 'Sec-Fetch-Dest': 'empty', Cookie: (await authCookie(env)) + '; __Host-g_sid=1' },
+  }), env, deps(f));
+  assert.equal(f.calls[0].init.headers.get('cookie'), null);
+  assert.equal(res.headers.get('set-cookie'), null);
+});
+
+test('public CDN navigations, other methods and other hosts still need the gate', async () => {
+  const env = await makeEnv();
+  const f = fakeFetch();
+  const cases = [
+    ['https://h-unpkg-1com.1brink.me/x', 'GET', { 'Sec-Fetch-Dest': 'document' }],
+    ['https://h-unpkg-1com.1brink.me/x', 'GET', { 'Sec-Fetch-Dest': 'iframe' }],
+    ['https://h-unpkg-1com.1brink.me/x', 'GET', { Accept: 'text/html,*/*' }],
+    ['https://h-unpkg-1com.1brink.me/x', 'POST', { 'Sec-Fetch-Dest': 'empty' }],
+    ['https://h-a-1unpkg-1com.1brink.me/x.js', 'GET', { 'Sec-Fetch-Dest': 'script' }],
+    ['https://h-a-1github-1io.1brink.me/x.js', 'GET', { 'Sec-Fetch-Dest': 'script' }],
+    ['https://gx.1brink.me/x.js', 'GET', { 'Sec-Fetch-Dest': 'script' }],
+  ];
+  for (const [u, method, h] of cases) {
+    const init = { method, headers: h };
+    if (method === 'POST') init.body = 'x';
+    const res = await handle(new Request(u, init), env, deps(f));
+    assert.equal(res.status, 302, `${method} ${u} ${JSON.stringify(h)}`);
+  }
+  assert.equal(f.calls.length, 0);
+});
