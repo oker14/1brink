@@ -2,6 +2,7 @@ name = "gate-worker"
 main = "src/index.js"
 compatibility_date = "2026-12-01"
 workers_dev = false
+keep_names = false
 routes = [{ pattern = "*.1brink.me/*", zone_name = "1brink.me" }]
 
 [[kv_namespaces]]

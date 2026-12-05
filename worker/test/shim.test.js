@@ -70,7 +70,7 @@ test('fetch maps cross-origin URLs and leaves the rest alone', async () => {
   win.fetch('blob:x');
   win.fetch('https://gx.1brink.me/same');
   win.fetch(new URL('https://a.github.io/s.json'));
-  win.fetch(new Request('https://galaxy.click/api/r', { method: 'POST' }));
+  await win.fetch(new Request('https://galaxy.click/api/r', { method: 'POST' }));
   win.fetch('http://[bad');
   assert.equal(calls[0][1], 'https://gx.1brink.me/api/x');
   assert.equal(calls[1][1], '/api/x');
@@ -150,7 +150,7 @@ test('missing classes are skipped silently', () => {
 });
 
 test('MessageEvent origin reports the real origin', () => {
-  const { win } = makeWin();
+  const { win } = makeWin('https://h-b-1github-1io.1brink.me/');
   installShim(win, { base: B }, LIB);
   const e = new win.MessageEvent('message', { origin: 'https://h-a-1github-1io.1brink.me' });
   assert.equal(e.origin, 'https://a.github.io');
@@ -222,4 +222,95 @@ test('shimTag is one self-contained ASCII inline script', () => {
   assert.equal(win.__1b, true);
   const leaked = Object.keys(win).filter((k) => /Host|ProxyUrl|installShim/.test(k));
   assert.deepEqual(leaked, []);
+});
+
+test('fetch keeps the body of a non-GET Request', async () => {
+  const { win, calls } = makeWin();
+  installShim(win, { base: B }, LIB);
+  const req = new Request('https://galaxy.click/api/save', {
+    method: 'POST', body: 'payload-123', headers: { 'content-type': 'text/plain', 'x-k': 'v' },
+  });
+  await win.fetch(req);
+  const sent = calls[0][1];
+  assert.ok(sent instanceof Request);
+  assert.equal(sent.url, 'https://gx.1brink.me/api/save');
+  assert.equal(sent.method, 'POST');
+  assert.equal(sent.headers.get('x-k'), 'v');
+  assert.equal(await sent.text(), 'payload-123');
+  // GET stays synchronous and keeps the method
+  win.fetch(new Request('https://galaxy.click/g', { method: 'HEAD' }));
+  assert.equal(calls[1][1].url, 'https://gx.1brink.me/g');
+  assert.equal(calls[1][1].method, 'HEAD');
+});
+
+test('fetch falls back to the original arguments when rebuilding fails', async () => {
+  const { win, calls } = makeWin();
+  installShim(win, { base: B }, LIB);
+  const req = new Request('https://galaxy.click/api/save', { method: 'POST', body: 'x' });
+  await req.text(); // body used: clone() now throws
+  await win.fetch(req, { a: 1 });
+  assert.equal(calls[0][1], req);
+  assert.deepEqual(calls[0][2], { a: 1 });
+});
+
+test('MessageEvent origin equal to our own origin stays as is', () => {
+  const { win } = makeWin('https://gx.1brink.me/play/1');
+  installShim(win, { base: B }, LIB);
+  assert.equal(new win.MessageEvent('message', { origin: 'https://gx.1brink.me' }).origin, 'https://gx.1brink.me');
+  assert.equal(new win.MessageEvent('message', { origin: 'https://h-a-1github-1io.1brink.me' }).origin, 'https://a.github.io');
+});
+
+test('win.open result and opener are proxied windows', () => {
+  const { win } = makeWin('https://h-a-1github-1io.1brink.me/');
+  const popup = makeRemote();
+  const realOpener = makeRemote();
+  win.open = function () { return popup; };
+  win.opener = realOpener;
+  installShim(win, { base: B }, LIB);
+  const w = win.open('https://galaxy.click/');
+  w.postMessage('hi', 'https://galaxy.click');
+  assert.deepEqual(popup.posted[0], ['hi', 'https://gx.1brink.me']);
+  assert.equal(new win.MessageEvent('message', { source: popup }).source, w);
+  assert.equal(win.opener, win.opener);
+  win.opener.postMessage('o', 'https://a.github.io');
+  assert.deepEqual(realOpener.posted[0], ['o', 'https://h-a-1github-1io.1brink.me']);
+  const { win: w2 } = makeWin();
+  w2.opener = null;
+  installShim(w2, { base: B }, LIB);
+  assert.equal(w2.opener, null);
+});
+
+test('proxy get respects non-configurable non-writable data properties', () => {
+  const { win } = makeWin();
+  installShim(win, { base: B }, LIB);
+  const real = makeRemote();
+  const fixed = () => 1; // no prototype: would normally be bound
+  Object.defineProperty(real, 'fixed', { value: fixed, writable: false, configurable: false });
+  const f = new win.HTMLIFrameElement();
+  f._cw = real;
+  assert.equal(f.contentWindow.fixed, fixed);
+});
+
+test('shimTag escapes <!-- and defines a local __name', () => {
+  const tag = shimTag(B);
+  assert.equal(tag.includes('<!--'), false);
+  const body = tag.replace(/^<script>|<\/script>$/g, '');
+  assert.match(body, /^\(function\(\)\{\s*var __name = function \(f\) \{ return f; \};/);
+});
+
+test('non-GET Request is rebuilt from a plain init with a buffered body', async () => {
+  const { win, calls } = makeWin();
+  const inits = [];
+  win.Request = class extends Request {
+    constructor(u, init) { super(u, init); inits.push(init); }
+  };
+  installShim(win, { base: B }, LIB);
+  const req = new win.Request('https://galaxy.click/api/save', { method: 'PUT', body: 'abc' });
+  inits.length = 0;
+  await win.fetch(req);
+  assert.equal(inits.length, 1);
+  assert.equal(inits[0] instanceof Request, false);
+  assert.equal(inits[0].method, 'PUT');
+  assert.ok(inits[0].body instanceof ArrayBuffer);
+  assert.equal(await calls[0][1].text(), 'abc');
 });

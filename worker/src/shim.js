@@ -127,16 +127,42 @@ export function installShim(win, cfg, lib) {
     var oFetch = win.fetch;
     if (typeof oFetch === 'function') {
       win.fetch = function () {
+        var orig = slice.call(arguments);
         var a = slice.call(arguments);
         try {
           var R = win.Request;
           if (R && a[0] instanceof R) {
-            var m = map(a[0].url);
-            if (m !== a[0].url) a[0] = new R(m, a[0]);
+            var req = a[0];
+            var m = map(req.url);
+            if (m !== req.url) {
+              var method = String(req.method || 'GET').toUpperCase();
+              if (method === 'GET' || method === 'HEAD') {
+                a[0] = new R(m, req);
+              } else {
+                return req.clone().arrayBuffer().then(function (buf) {
+                  var init = { method: req.method, body: buf };
+                  var keys = ['headers', 'credentials', 'mode', 'cache', 'redirect', 'referrer',
+                    'referrerPolicy', 'integrity', 'keepalive', 'signal'];
+                  for (var k = 0; k < keys.length; k++) {
+                    if (keys[k] in req && req[keys[k]] !== undefined) init[keys[k]] = req[keys[k]];
+                  }
+                  // navigate mode cannot be used to build a Request
+                  if (init.mode === 'navigate') delete init.mode;
+                  a[0] = new R(m, init);
+                  return a;
+                }).then(function (args) {
+                  return oFetch.apply(win, args);
+                }, function () {
+                  return oFetch.apply(win, orig);
+                });
+              }
+            }
           } else if (a.length > 0) {
             a[0] = map(a[0]);
           }
-        } catch (e) {}
+        } catch (e) {
+          return oFetch.apply(win, orig);
+        }
         return oFetch.apply(win, a);
       };
     }
@@ -164,7 +190,7 @@ export function installShim(win, cfg, lib) {
       win.open = function () {
         var a = slice.call(arguments);
         if (a.length > 0) a[0] = map(a[0]);
-        return oOpen.apply(win, a);
+        return proxyFor(oOpen.apply(win, a));
       };
     }
   } catch (e) {}
@@ -214,6 +240,10 @@ export function installShim(win, cfg, lib) {
       get: function (t, prop) {
         if (prop === 'postMessage') return post;
         var v = Reflect.get(real, prop);
+        try {
+          var od = Reflect.getOwnPropertyDescriptor(real, prop);
+          if (od && !od.configurable && 'value' in od && !od.writable) return v;
+        } catch (e) {}
         // Native methods need the real window as `this`. Constructors and
         // page functions (which have a prototype) are returned as they are.
         if (typeof v === 'function' && !Object.prototype.hasOwnProperty.call(v, 'prototype')) {
@@ -241,7 +271,12 @@ export function installShim(win, cfg, lib) {
     return isForeignWindow(s) ? proxyFor(s) : s;
   });
   patchGetter('MessageEvent', 'origin', function (o) {
-    try { return fromP(o, base); } catch (e) { return o; }
+    try {
+      if (o === win.location.origin) return o;
+      return fromP(o, base);
+    } catch (e) {
+      return o;
+    }
   });
 
   try {
@@ -264,18 +299,36 @@ export function installShim(win, cfg, lib) {
       });
     }
   } catch (e) {}
+
+  try {
+    var realOpener = win.opener;
+    if (realOpener && realOpener !== win) {
+      var openerProxy = proxyFor(realOpener);
+      Object.defineProperty(win, 'opener', {
+        get: function () { return openerProxy; },
+        set: function (v) {
+          // assigning opener (usually null) replaces it, as in browsers
+          Object.defineProperty(win, 'opener', { value: v, writable: true, configurable: true, enumerable: true });
+        },
+        configurable: true,
+        enumerable: true,
+      });
+    }
+  } catch (e) {}
 }
 
 // One inline <script> that defines the host helpers and installShim inside an
-// IIFE and runs it against the page window.
+// IIFE and runs it against the page window. The local __name covers helper
+// calls a bundler may have added to the serialized functions.
 export function shimTag(base) {
   const fns = [encodeHost, decodeHost, toProxyUrl, fromProxyUrl, installShim];
   const body =
     fns.map(String).join('\n') +
     '\n' + installShim.name + '(window,{base:' + JSON.stringify(String(base)) + '},' +
     '{toProxyUrl:' + toProxyUrl.name + ',fromProxyUrl:' + fromProxyUrl.name + '});';
-  const js = ('(function(){\n' + body + '\n})();')
+  const js = ('(function(){\nvar __name = function (f) { return f; };\n' + body + '\n})();')
     .replace(/<\/(script)/gi, '<\\/$1')
+    .replace(/<!--/g, '<\\!--')
     .replace(/[\u0080-￿]/g, (c) => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
   return '<script>' + js + '</script>';
 }
