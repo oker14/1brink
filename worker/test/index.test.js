@@ -172,11 +172,22 @@ test('upstream failure gives a plain 502 without error text', async () => {
 test('hosts outside the base domain are a 404', async () => {
   const env = await makeEnv();
   const f = fakeFetch();
-  for (const u of ['https://notes.1brink.me.evil.com/', 'https://1brink.me/', 'https://www.1brink.me/']) {
+  for (const u of ['https://notes.1brink.me.evil.com/', 'https://1brink.me/']) {
     const res = await handle(new Request(u), env, deps(f));
     assert.equal(res.status, 404, u);
     assert.equal(res.headers.get('x-robots-tag'), 'noindex, nofollow');
   }
+  assert.equal(f.calls.length, 0);
+});
+
+test('www redirects to the main site without the gate or an upstream fetch', async () => {
+  const env = await makeEnv();
+  const f = fakeFetch();
+  const res = await handle(new Request('https://www.1brink.me/a/b?x=1'), env, deps(f));
+  assert.equal(res.status, 301);
+  assert.equal(res.headers.get('location'), 'https://1brink.me/a/b?x=1');
+  const res2 = await handle(new Request('https://WWW.1brink.me/'), env, deps(f));
+  assert.equal(res2.headers.get('location'), 'https://1brink.me/');
   assert.equal(f.calls.length, 0);
 });
 

@@ -195,7 +195,10 @@ export async function handle(request, env, deps = {}) {
   try {
     const url = new URL(request.url);
     const host = url.hostname.toLowerCase();
-    if (!host.endsWith('.' + BASE) || host === 'www.' + BASE) return page(404, 'Not found');
+    if (host === 'www.' + BASE) {
+      return new Response(null, { status: 301, headers: { Location: 'https://' + BASE + url.pathname + url.search } });
+    }
+    if (!host.endsWith('.' + BASE)) return page(404, 'Not found');
     if (url.pathname === '/robots.txt' && (request.method === 'GET' || request.method === 'HEAD')) {
       return robots();
     }
