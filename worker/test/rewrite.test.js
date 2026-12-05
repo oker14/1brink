@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  REWRITE_ATTRS, rewriteAttr, rewriteSrcset, rewriteMetaRefresh, rewriteCss, rewriteJsOrigin,
+  REWRITE_ATTRS, rewriteAttr, rewriteSrcset, rewriteMetaRefresh, rewriteCss, rewriteJsOrigin, htmlRewriter, INLINE_SCRIPT_CAP,
 } from '../src/rewrite.js';
 
 const B = '1brink.me';
@@ -57,4 +57,53 @@ test('rewriteAttr', () => {
   assert.equal(rewriteAttr('href', 'javascript:void 0', B), 'javascript:void 0');
   assert.equal(rewriteAttr('href', 'https://galaxy.click/a', B), 'https://gx.1brink.me/a');
   assert.equal(rewriteAttr('srcset', 'https://galaxy.click/a.png 1x', B), 'https://gx.1brink.me/a.png 1x');
+});
+
+class SpyRewriter {
+  constructor() { this.handlers = []; }
+  on(sel, h) { this.handlers.push([sel, h]); return this; }
+}
+
+function chunk(text, last) {
+  return {
+    text, lastInTextNode: last, removed: false, out: null,
+    remove() { this.removed = true; },
+    replace(c, o) { this.out = [c, o]; },
+  };
+}
+
+// Feeds text chunks to every script text handler and returns the resulting text.
+function runScriptText(rw, pieces) {
+  const hs = rw.handlers.filter(([sel, h]) => sel === 'script' && typeof h.text === 'function');
+  const chunks = pieces.map((t, i) => chunk(t, i === pieces.length - 1));
+  for (const c of chunks) for (const [, h] of hs) h.text(c);
+  return {
+    count: hs.length,
+    chunks,
+    text: chunks.map((c) => (c.out ? c.out[0] : c.removed ? '' : c.text)).join(''),
+  };
+}
+
+test('inline scripts on game pages get the galaxy origin, even split across chunks', () => {
+  const rw = htmlRewriter(B, '<script></script>', SpyRewriter, { galaxyPage: false });
+  const r = runScriptText(rw, ["parent.postMessage(d,'https://gal", "axy.click');if(o==='https://galaxy.click')x()", '']);
+  assert.equal(r.count, 1);
+  assert.equal(r.text, "parent.postMessage(d,'https://gx.1brink.me');if(o==='https://gx.1brink.me')x()");
+  assert.deepEqual(r.chunks[2].out[1], { html: true });
+  // the next script starts with an empty buffer
+  assert.equal(runScriptText(rw, ['a<b&&"https://galaxy.click"']).text, 'a<b&&"https://gx.1brink.me"');
+});
+
+test('inline scripts on the galaxy page are left alone', () => {
+  const rw = htmlRewriter(B, '<script></script>', SpyRewriter, { galaxyPage: true });
+  assert.equal(runScriptText(rw, ["x('https://galaxy.click')"]).count, 0);
+});
+
+test('inline scripts over the cap pass through unchanged', () => {
+  const rw = htmlRewriter(B, '<script></script>', SpyRewriter, { galaxyPage: false });
+  const big = 'x'.repeat(INLINE_SCRIPT_CAP);
+  const pieces = ["'https://galaxy.click';", big, "'https://galaxy.click'", ''];
+  assert.equal(runScriptText(rw, pieces).text, pieces.join(''));
+  // the following script is rewritten again
+  assert.equal(runScriptText(rw, ["'https://galaxy.click'"]).text, "'https://gx.1brink.me'");
 });

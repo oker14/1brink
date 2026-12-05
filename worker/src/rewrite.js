@@ -52,11 +52,13 @@ export function rewriteCss(text, base) {
     ));
 }
 
+export const INLINE_SCRIPT_CAP = 1024 * 1024;
+
 export function rewriteJsOrigin(text, base) {
   return text.replaceAll('https://galaxy.click', 'https://gx.' + base);
 }
 
-export function htmlRewriter(base, headHtml, RewriterClass = globalThis.HTMLRewriter) {
+export function htmlRewriter(base, headHtml, RewriterClass = globalThis.HTMLRewriter, { galaxyPage = false } = {}) {
   const rw = new RewriterClass();
   let injected = false;
   let sawHead = false;
@@ -71,6 +73,33 @@ export function htmlRewriter(base, headHtml, RewriterClass = globalThis.HTMLRewr
         for (const a of attrs) {
           const v = el.getAttribute(a);
           if (v !== null) el.setAttribute(a, rewriteAttr(a, v, base));
+        }
+      },
+    });
+  }
+  if (!galaxyPage) {
+    // On game pages galaxy is the gx host everywhere, inline scripts included.
+    // Chunks are buffered so a literal split across chunks is still found.
+    // Very large scripts are passed through unchanged once over the cap.
+    let buf = '';
+    let pass = false;
+    rw.on('script', {
+      text(t) {
+        if (pass) {
+          if (t.lastInTextNode) pass = false;
+          return;
+        }
+        buf += t.text;
+        if (t.lastInTextNode) {
+          const out = rewriteJsOrigin(buf, base);
+          buf = '';
+          t.replace(out, { html: true });
+        } else if (buf.length > INLINE_SCRIPT_CAP) {
+          t.replace(buf, { html: true });
+          buf = '';
+          pass = true;
+        } else {
+          t.remove();
         }
       },
     });

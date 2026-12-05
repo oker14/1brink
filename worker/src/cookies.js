@@ -1,4 +1,4 @@
-import { UP_COOKIE_PREFIX, BASE, ENTRY, GALAXY_LABEL } from './config.js';
+import { UP_COOKIE_PREFIX, BASE, GALAXY_LABEL } from './config.js';
 
 // Only cookies we renamed ourselves (__Host-g_<name>) reach the upstream site.
 // The gate cookie and anything else the browser holds are never forwarded.
@@ -28,13 +28,10 @@ export function isCrossSiteSub(request) {
   if (site !== 'same-site' && site !== 'cross-site') return false;
   const dest = request.headers.get('sec-fetch-dest');
   const method = request.method.toUpperCase();
-  if (dest === 'document' && (method === 'GET' || method === 'HEAD')) return false;
-  if (dest === 'iframe') {
-    try {
-      const ref = new URL(request.headers.get('referer'));
-      if (ref.hostname === ENTRY + '.' + BASE) return false;
-    } catch { /* no usable referer: treat as cross-site */ }
-  }
+  // Top-level and framed navigations keep the session. Framing is safe because
+  // galaxy responses only allow frame-ancestors 'self' and the entry host; the
+  // cloak tab (about:blank) sends no Referer, so the Referer cannot be required.
+  if ((dest === 'document' || dest === 'iframe') && (method === 'GET' || method === 'HEAD')) return false;
   return true;
 }
 

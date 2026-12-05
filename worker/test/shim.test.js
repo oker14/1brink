@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { installShim, shimTag } from '../src/shim.js';
 import { toProxyUrl, fromProxyUrl } from '../src/hosts.js';
+import { rewriteJsOrigin } from '../src/rewrite.js';
 
 const B = '1brink.me';
 const LIB = { toProxyUrl, fromProxyUrl };
@@ -154,8 +155,47 @@ test('MessageEvent origin reports the real origin', () => {
   installShim(win, { base: B }, LIB);
   const e = new win.MessageEvent('message', { origin: 'https://h-a-1github-1io.1brink.me' });
   assert.equal(e.origin, 'https://a.github.io');
-  assert.equal(new win.MessageEvent('message', { origin: 'https://gx.1brink.me' }).origin, 'https://galaxy.click');
+  // on game pages galaxy is gx everywhere
+  assert.equal(new win.MessageEvent('message', { origin: 'https://gx.1brink.me' }).origin, 'https://gx.1brink.me');
   assert.equal(new win.MessageEvent('message', { origin: 'null' }).origin, 'null');
+});
+
+test('MessageEvent origin on the galaxy page maps game hosts to real ones', () => {
+  const { win } = makeWin('https://gx.1brink.me/play/1');
+  installShim(win, { base: B, galaxyPage: true }, LIB);
+  assert.equal(new win.MessageEvent('message', { origin: 'https://h-a-1github-1io.1brink.me' }).origin, 'https://a.github.io');
+  assert.equal(new win.MessageEvent('message', { origin: 'https://gx.1brink.me' }).origin, 'https://gx.1brink.me');
+});
+
+test('shimTag passes the galaxyPage flag', () => {
+  for (const [flag, want] of [[true, 'https://galaxy.click'], [false, 'https://gx.1brink.me']]) {
+    const body = shimTag(B, { galaxyPage: flag }).replace(/^<script>|<\/script>$/g, '');
+    // a game page that is not our own origin: only the flag decides how gx is reported
+    const { win } = makeWin('https://h-a-1github-1io.1brink.me/');
+    vm.runInNewContext(body, { window: win, URL });
+    assert.equal(new win.MessageEvent('message', { origin: 'https://gx.1brink.me' }).origin, want, String(flag));
+  }
+});
+
+test('game script talks to galaxy as gx: cloud save round trip', () => {
+  const { win } = makeWin('https://h-a-1github-1io.1brink.me/game/');
+  const realParent = makeRemote();
+  win.parent = realParent;
+  const listeners = [];
+  win.addEventListener = (type, fn) => { if (type === 'message') listeners.push(fn); };
+  const shimBody = shimTag(B, { galaxyPage: false }).replace(/^<script>|<\/script>$/g, '');
+  vm.runInNewContext(shimBody, { window: win, URL });
+  const src = "parent.postMessage(d,'https://galaxy.click');"
+    + "addEventListener('message',e=>{if(e.origin==='https://galaxy.click')ok()})";
+  const game = rewriteJsOrigin(src, B);
+  let fired = 0;
+  vm.runInNewContext(game, {
+    parent: win.parent, addEventListener: win.addEventListener, d: { save: 1 }, ok: () => { fired++; },
+  });
+  assert.equal(realParent.posted.length, 1);
+  assert.equal(realParent.posted[0][1], 'https://gx.1brink.me');
+  for (const fn of listeners) fn(new win.MessageEvent('message', { origin: 'https://gx.1brink.me', source: realParent }));
+  assert.equal(fired, 1);
 });
 
 test('iframe contentWindow postMessage and source identity', () => {
@@ -198,7 +238,7 @@ test('same-window postMessage and parent', () => {
   assert.deepEqual(realParent.posted[0], ['save', 'https://gx.1brink.me']);
   const e = new win.MessageEvent('message', { source: realParent, origin: 'https://gx.1brink.me' });
   assert.equal(e.source, win.parent);
-  assert.equal(e.origin, 'https://galaxy.click');
+  assert.equal(e.origin, 'https://gx.1brink.me');
 });
 
 test('top window keeps its own parent', () => {

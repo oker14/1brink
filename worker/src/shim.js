@@ -270,9 +270,14 @@ export function installShim(win, cfg, lib) {
     if (p) return p;
     return isForeignWindow(s) ? proxyFor(s) : s;
   });
+  // On game pages galaxy is known by its proxy origin everywhere (game scripts
+  // are rewritten to match), so only the galaxy page maps it back.
+  var gxOrigin = toP('https://galaxy.click', base);
+  var galaxyPage = !!cfg.galaxyPage;
   patchGetter('MessageEvent', 'origin', function (o) {
     try {
       if (o === win.location.origin) return o;
+      if (!galaxyPage && o === gxOrigin) return o;
       return fromP(o, base);
     } catch (e) {
       return o;
@@ -320,11 +325,12 @@ export function installShim(win, cfg, lib) {
 // One inline <script> that defines the host helpers and installShim inside an
 // IIFE and runs it against the page window. The local __name covers helper
 // calls a bundler may have added to the serialized functions.
-export function shimTag(base) {
+export function shimTag(base, { galaxyPage = false } = {}) {
   const fns = [encodeHost, decodeHost, toProxyUrl, fromProxyUrl, installShim];
   const body =
     fns.map(String).join('\n') +
-    '\n' + installShim.name + '(window,{base:' + JSON.stringify(String(base)) + '},' +
+    '\n' + installShim.name + '(window,{base:' + JSON.stringify(String(base)) +
+    ',galaxyPage:' + (galaxyPage ? 'true' : 'false') + '},' +
     '{toProxyUrl:' + toProxyUrl.name + ',fromProxyUrl:' + fromProxyUrl.name + '});';
   const js = ('(function(){\nvar __name = function (f) { return f; };\n' + body + '\n})();')
     .replace(/<\/(script)/gi, '<\\/$1')

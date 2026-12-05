@@ -366,3 +366,27 @@ test('js over the byte limit keeps its content-length and body', async () => {
   assert.equal(res.headers.get('content-length'), String(js.length));
   assert.equal(await res.text(), js);
 });
+
+test('html rewriter is told whether the page is galaxy', async () => {
+  const env = await makeEnv();
+  const ck = await authCookie(env);
+  const seen = [];
+  class SpyRewriter {
+    constructor() { seen.push(this); this.handlers = []; }
+    on(sel, h) { this.handlers.push([sel, h]); return this; }
+    transform(resp) { return resp; }
+  }
+  const html = () => fakeFetch(new Response('<html></html>', { headers: { 'Content-Type': 'text/html' } }));
+  await handle(new Request('https://gx.1brink.me/', { headers: { Cookie: ck } }), env, { ...deps(html()), HTMLRewriter: SpyRewriter });
+  await handle(new Request('https://h-a-1github-1io.1brink.me/', { headers: { Cookie: ck } }), env, { ...deps(html()), HTMLRewriter: SpyRewriter });
+  const scriptText = (rw) => rw.handlers.some(([sel, h]) => sel === 'script' && typeof h.text === 'function');
+  const headHtml = (rw) => {
+    let got = '';
+    rw.handlers.find(([sel]) => sel === 'head')[1].element({ prepend(h) { got = h; } });
+    return got;
+  };
+  assert.equal(scriptText(seen[0]), false);
+  assert.equal(scriptText(seen[1]), true);
+  assert.match(headHtml(seen[0]), /galaxyPage:true/);
+  assert.match(headHtml(seen[1]), /galaxyPage:false/);
+});

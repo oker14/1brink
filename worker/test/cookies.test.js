@@ -22,8 +22,14 @@ test('isCrossSiteSub', () => {
   assert.equal(isCrossSiteSub(R({ 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Mode': 'no-cors' })), true);
   assert.equal(isCrossSiteSub(R({ 'Sec-Fetch-Site': 'same-site', 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document' })), false);
   assert.equal(isCrossSiteSub(R({ 'Sec-Fetch-Site': 'same-site', 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'document' }, 'POST')), true);
-  assert.equal(isCrossSiteSub(R({ 'Sec-Fetch-Site': 'same-site', 'Sec-Fetch-Dest': 'iframe', Referer: 'https://h-a-1github-1io.1brink.me/' })), true);
+  // iframe navigations behave like document navigations (galaxy sets frame-ancestors)
+  assert.equal(isCrossSiteSub(R({ 'Sec-Fetch-Site': 'same-site', 'Sec-Fetch-Dest': 'iframe', Referer: 'https://h-a-1github-1io.1brink.me/' })), false);
   assert.equal(isCrossSiteSub(R({ 'Sec-Fetch-Site': 'same-site', 'Sec-Fetch-Dest': 'iframe', Referer: 'https://notes.1brink.me/' })), false);
+  // cloak tab: about:blank sends no Referer
+  assert.equal(isCrossSiteSub(R({ 'Sec-Fetch-Site': 'same-site', 'Sec-Fetch-Mode': 'navigate', 'Sec-Fetch-Dest': 'iframe' })), false);
+  assert.equal(isCrossSiteSub(R({ 'Sec-Fetch-Site': 'cross-site', 'Sec-Fetch-Dest': 'iframe' }, 'HEAD')), false);
+  assert.equal(isCrossSiteSub(R({ 'Sec-Fetch-Site': 'same-site', 'Sec-Fetch-Dest': 'iframe' }, 'POST')), true);
+  assert.equal(isCrossSiteSub(R({ 'Sec-Fetch-Site': 'same-site', 'Sec-Fetch-Dest': 'iframe', Referer: 'https://notes.1brink.me/' }, 'POST')), true);
   assert.equal(isCrossSiteSub(R({ 'Sec-Fetch-Site': 'same-origin', 'Sec-Fetch-Mode': 'cors' })), false);
   assert.equal(isCrossSiteSub(R({ Origin: 'https://h-x.1brink.me' })), true);
   assert.equal(isCrossSiteSub(R({ Origin: 'https://gx.1brink.me' })), false);

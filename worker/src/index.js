@@ -134,7 +134,8 @@ async function proxy(request, env, deps, url, upstreamHost) {
 
   if (type.includes('text/html')) {
     changed();
-    const rw = htmlRewriter(BASE, shimTag(BASE), deps.HTMLRewriter);
+    const galaxyPage = upstreamHost === GALAXY_HOST;
+    const rw = htmlRewriter(BASE, shimTag(BASE, { galaxyPage }), deps.HTMLRewriter, { galaxyPage });
     return rw.transform(new Response(upstream.body, respInit));
   }
   if (type.includes('text/css') && isUtf8(type)) {
